@@ -1,0 +1,198 @@
+#!/bin/zsh
+# spotify-cpu-guard: reload Spotify's UI when it keeps using more than a full CPU core.
+#
+# Spotify's desktop UI process ("Spotify Helper (Renderer)") can get stuck in a
+# JavaScript retry loop that burns ~100% of a core even while playback is
+# paused. This adds up the CPU used by every process inside Spotify.app. Once
+# that total has stayed above the threshold for SCG_STRIKES samples in a row
+# (so short spikes like launching or scrolling are ignored), it steps in,
+# gently first:
+#
+#   1. Reload: end the busiest UI process. Spotify starts a fresh one within a
+#      second or two; the app itself and playback keep running.
+#   2. Restart: quit Spotify and reopen it in the background. Used when it is
+#      hot again within SCG_ESCALATE_AFTER seconds of a reload, when no new UI
+#      process appears, or when the busy process isn't a UI process.
+#   3. Quit: if it is hot again within SCG_ESCALATE_AFTER seconds of a restart,
+#      quit Spotify and leave it closed.
+#
+# Settings, as environment variables (the LaunchAgent sets them):
+#   SCG_THRESHOLD       CPU % summed over all Spotify processes; 100 = one full core  [100]
+#   SCG_INTERVAL        seconds between samples                                       [10]
+#   SCG_STRIKES         consecutive samples over the threshold before stepping in     [3]
+#   SCG_ESCALATE_AFTER  seconds after a fix during which a repeat takes the next step [600]
+#   SCG_APP             app bundle to watch                      [/Applications/Spotify.app]
+#   SCG_NOTIFY          1 = show a notification after each fix                        [1]
+#   SCG_DRY_RUN         1 = only log what it would do                                 [0]
+
+zmodload zsh/datetime || exit 1   # EPOCHREALTIME, EPOCHSECONDS, strftime
+
+threshold=${SCG_THRESHOLD:-100}
+interval=${SCG_INTERVAL:-10}
+strikes_needed=${SCG_STRIKES:-3}
+escalate_after=${SCG_ESCALATE_AFTER:-600}
+app=${SCG_APP:-/Applications/Spotify.app}
+notify_on=${SCG_NOTIFY:-1}
+dry_run=${SCG_DRY_RUN:-0}
+app_name=${${app:t}%.app}
+main_exe=$app/Contents/MacOS/$app_name
+
+log() { print -r -- "$(strftime '%Y-%m-%d %H:%M:%S' $EPOCHSECONDS) $*" }
+
+notify() {
+  (( notify_on )) || return 0
+  osascript -e "display notification \"$1\" with title \"$app_name CPU guard\"" >/dev/null 2>&1
+}
+
+# One line per process inside the app bundle:
+# "<pid> <cpu seconds used so far> <1 if main process> <1 if UI (renderer) process>"
+snapshot() {
+  ps -axo pid=,time=,comm= | awk -v prefix="$app/Contents/" -v main="$main_exe" '
+    {
+      pid = $1; t = $2
+      sub(/^[ \t]*[^ \t]+[ \t]+[^ \t]+[ \t]+/, "")   # what is left is the executable path
+      if (index($0, prefix) != 1) next
+      days = 0                                       # time is [dd-][hh:]mm:ss.ss
+      if (split(t, d, "-") == 2) { days = d[1]; t = d[2] }
+      n = split(t, f, ":"); secs = 0
+      for (i = 1; i <= n; i++) secs = secs * 60 + f[i]
+      print pid, secs + days * 86400, ($0 == main), (index($0, "(Renderer)") > 0)
+    }'
+}
+
+main_pid() { snapshot | awk '$3 == 1 { print $1; exit }' }
+ui_pids()  { snapshot | awk '$4 == 1 { print $1 }' }
+
+# Ends a process: asks it to quit, and forces it after $2 seconds.
+stop_pid() {
+  local pid=$1 grace=$2 i
+  kill -TERM $pid 2>/dev/null || return 0
+  for i in {1..$grace}; do kill -0 $pid 2>/dev/null || return 0; sleep 1; done
+  log "pid $pid ignored the quit request for ${grace}s; force-killing it"
+  kill -KILL $pid 2>/dev/null
+}
+
+# Step 1. Ends the busy UI process and waits for the app to start a fresh one.
+# Returns 1 if no new UI process appears.
+reload_ui() {
+  local old=$1 i
+  local -a new
+  log "reloading $app_name's UI (ending pid $old)"
+  stop_pid $old 5
+  for i in {1..15}; do
+    new=(${(f)"$(ui_pids)"})
+    new=(${new:#$old})
+    if (( ${#new} )); then
+      log "$app_name started a new UI process (pid ${new[1]})"
+      return 0
+    fi
+    sleep 1
+  done
+  log "$app_name didn't start a new UI process within 15s"
+  return 1
+}
+
+# Step 3 (and the first half of step 2). Quits the app and clears out leftover helpers.
+quit_app() {
+  local pid=$(main_pid) p
+  if [[ -n $pid ]]; then
+    log "quitting $app_name (pid $pid)"
+    stop_pid $pid 15
+    sleep 3   # helper processes normally exit on their own once the main process is gone
+  fi
+  for p in ${(f)"$(snapshot | cut -d' ' -f1)"}; do
+    [[ -n $p ]] || continue
+    log "stopping leftover process $p"
+    kill -KILL $p 2>/dev/null
+  done
+}
+
+# Step 2. Quits the app and reopens it in the background.
+restart_app() {
+  quit_app
+  log "reopening $app_name"
+  if [[ $app == *.app ]]; then
+    open -g -a "$app"
+  else
+    "$main_exe" >/dev/null 2>&1 &!   # a plain folder, as used when testing this script
+  fi
+}
+
+step=0       # last step taken: 1 reload, 2 restart, 3 quit
+last_fix=0   # when it was taken
+
+# Picks and takes the next step. Args: CPU %, busiest pid, 1 if that pid is a UI process.
+fix() {
+  local pct=$1 hot_pid=$2 hot_is_ui=$3
+  local why="it used about ${pct}% CPU for $(( strikes_needed * interval ))s"
+  local -a names=("reload the UI (pid $hot_pid)" "restart $app_name" "quit $app_name")
+  local next=1
+  (( EPOCHSECONDS - last_fix < escalate_after )) && next=$(( step + 1 ))
+  (( next == 1 && ! hot_is_ui )) && next=2
+  (( next > 3 )) && next=3
+
+  if (( dry_run )); then
+    log "dry run: would ${names[next]}"
+  else
+    if (( next == 1 )); then
+      if reload_ui $hot_pid; then
+        notify "Reloaded its UI after $why. Playback wasn't touched."
+      else
+        next=2
+      fi
+    fi
+    if (( next == 2 )); then
+      restart_app
+      notify "Restarted it after $why."
+    elif (( next == 3 )); then
+      quit_app
+      notify "Quit it: $why, even after a reload and a restart. Reopen it when you need it."
+    fi
+  fi
+  step=$next
+  last_fix=$EPOCHSECONDS
+}
+
+typeset -A prev cur
+prev_time=0
+strikes=0
+log "watching $app_name: steps in after $strikes_needed samples ${interval}s apart above ${threshold}% CPU (reload UI, then restart, then quit)$( (( dry_run )) && print ' (dry run)')"
+
+while true; do
+  now=$EPOCHREALTIME
+  cur=()
+  float used=0 hot_used=0
+  hot_pid= hot_ui=0
+  for pid secs is_main is_ui in $(snapshot); do
+    cur[$pid]=$secs
+    before=${prev[$pid]-}           # processes new since the last sample count from the next one
+    [[ -n $before ]] && (( secs > before )) || continue
+    (( used += secs - before ))
+    if (( secs - before > hot_used )); then
+      hot_used=$(( secs - before )); hot_pid=$pid; hot_ui=$is_ui
+    fi
+  done
+
+  if (( prev_time > 0 && ${#cur} > 0 )); then
+    # Divide by the real elapsed time, so time spent asleep never counts as CPU use.
+    pct=$(printf '%.0f' $(( used * 100 / (now - prev_time) )))
+    if (( pct > threshold )); then
+      (( strikes++ ))
+      log "$app_name at ${pct}% CPU ($strikes/$strikes_needed)"
+      if (( strikes >= strikes_needed )); then
+        fix $pct "$hot_pid" $hot_ui
+        strikes=0
+        cur=()
+      fi
+    elif (( strikes > 0 )); then
+      log "$app_name back down to ${pct}% CPU"
+      strikes=0
+    fi
+  else
+    strikes=0
+  fi
+
+  prev=("${(@kv)cur}")
+  prev_time=$now
+  sleep $interval
+done
