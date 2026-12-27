@@ -27,8 +27,8 @@ core) for 3 samples in a row, about 30 seconds, it steps in, gently first:
    closed.
 
 Short spikes, such as Spotify starting up, are ignored, and time the Mac spends asleep never
-counts as CPU use. Each fix shows a notification and is logged. The guard itself uses
-essentially no CPU and a few MB of memory, and needs no special permissions.
+counts as CPU use. Every fix is logged, and restarts and quits also show a notification. The
+guard itself uses essentially no CPU and a few MB of memory, and needs no special permissions.
 
 ## Install
 
@@ -69,7 +69,7 @@ SCG_THRESHOLD=150 SCG_STRIKES=6 ./install.sh
 | `SCG_INTERVAL`       | `10`                        | Seconds between samples                                         |
 | `SCG_STRIKES`        | `3`                         | Samples in a row over the threshold before stepping in          |
 | `SCG_ESCALATE_AFTER` | `600`                       | Seconds after a fix during which a repeat takes the next step   |
-| `SCG_NOTIFY`         | `1`                         | `1` shows a notification after each fix                         |
+| `SCG_NOTIFY`         | `1`                         | Notifications: `0` none, `1` restarts and quits, `2` also reloads |
 | `SCG_DRY_RUN`        | `0`                         | `1` only logs what it would do                                  |
 | `SCG_APP`            | `/Applications/Spotify.app` | App bundle to watch                                             |
 
